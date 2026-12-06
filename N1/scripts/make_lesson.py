@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Build one daily N1 lesson: slides, TTS audio, SRT captions, MP4 video.
 
-Usage: make_lesson.py --day N | --day auto
+Usage: make_lesson.py --day N | --day auto [--hook-file PATH]
 Outputs: lessons/day-NNN/{video.mp4, caption.srt, script.md, slides/*.png}
 """
+import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -22,8 +24,9 @@ sys.path.insert(0, str(BASE / "scripts"))
 from slides import render_all  # noqa: E402
 
 TTS = "/opt/hatch/bin/tts"
-VI_VOICE = "avocado_v2:vd2_r8_rep5k_3492_v068_28k_g5k"   # Vietnamese, female
-JA_VOICE = "avocado_v2:vd2_r8_rep1k_a134_v068_28k_g5k"  # Japanese, female
+VI_VOICE = "avocado_v2:vd2_r8_rep5k_3492_v068_28k_g5k"   # Vietnamese, female (user chọn 2026-10-21)
+JA_VOICE = "avocado_v2:vd2_r82_rep5k_2026_v068_28k_g5k"  # Japanese, female (user chọn 2026-10-21)
+TEMPLATE_V = "v6"  # tăng số này mỗi khi đổi template lời thoại hoặc giọng đọc
 GAP = 0.35  # seconds of silence between narration chunks
 
 
@@ -43,20 +46,38 @@ def load_day(day):
     raise SystemExit(f"Không tìm thấy dữ liệu bài {day}")
 
 
+_JA_RUN = r"[\u3040-\u30ff\u4e00-\u9fff々〜…・、。！？「」『』（）]"
+
+
 def split_mixed(text):
     """Split mixed Vietnamese/Japanese text into (lang, chunk) pieces."""
-    parts = re.split(r"([\u3040-\u30ff\u4e00-\u9fff々〜…・、。！？「」『』（）]+)", text)
+    parts = re.split(f"({_JA_RUN}+)", text)
     out = []
     for p in parts:
         p = p.strip(" \t")
         if not p:
             continue
-        lang = "ja" if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", p) else "vi"
+        lang = "ja" if re.search(_JA_RUN, p) else "vi"
         out.append((lang, p))
     return out
 
 
-def build_segments(d):
+def clean_speech(text):
+    """Làm sạch ký hiệu để TTS đọc tự nhiên, không ngắt quãng."""
+    rep = {"／": ". ", "/": ". ", "→": " thành ", "＋": " cộng ", "+": " cộng ",
+           "＝": " nghĩa là ", "=": " nghĩa là ",
+           "・": ", ", "…": "", "...": " ", "※": "", "★": "", "📌": "", "💡": "",
+           "(": ", ", ")": " ", "（": ", ", "）": " ",
+           "「": "", "」": "", ":": ", ", "〜": ""}
+    for a, b in rep.items():
+        text = text.replace(a, b)
+    text = re.sub(r"\bV(?=\W)", "động từ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"([,.])\1+", r"\1", text)
+    return text
+
+
+def build_segments(d, hook=None):
     day = d["day"]
     g = d["grammar"]
     segs = []
@@ -66,22 +87,33 @@ def build_segments(d):
             {"lang": lang, "text": t, "caption": c or t}
             for lang, t, c in chunks]})
 
-    S("intro", [
-        ("vi", f"Xin chào các bạn! Chào mừng đến với N1 mỗi ngày, bài số {day}.", None),
-        ("vi", f"Hôm nay chúng ta sẽ chinh phục mẫu ngữ pháp {d['theme_vi'].lower()}, "
-               f"{len(d['kanji'])} chữ Kanji và {len(d['vocab'])} từ vựng N1 hoàn toàn mới.", None),
-        ("vi", "Cùng bắt đầu nào!", None),
-    ])
+    if hook:
+        # Prompt 11: mở đầu bằng hook tò mò do user chọn, không chào hỏi/không logo.
+        S("intro", [
+            ("vi", hook, None),
+            ("vi", f"Xem hết bài này, bạn sẽ nắm chắc mẫu {g['pattern']}, "
+                   f"{len(d['kanji'])} chữ Kanji và {len(d['vocab'])} từ vựng mới.", None),
+        ])
+    else:
+        S("intro", [
+            ("vi", f"Xin chào các bạn! Chào mừng đến với N1 mỗi ngày, bài số {day}.", None),
+            ("vi", f"Hôm nay chúng ta sẽ chinh phục mẫu ngữ pháp {d['theme_vi'].lower()}, "
+                   f"{len(d['kanji'])} chữ Kanji và {len(d['vocab'])} từ vựng N1 hoàn toàn mới.", None),
+            ("vi", "Cùng bắt đầu nào!", None),
+        ])
 
     gram_chunks = [("vi", "Ngữ pháp hôm nay là", None),
                    ("ja", g["pattern_ja"], f"{g['pattern']}\n{g['meaning_vi']}"),
                    ("vi", f"Nghĩa là: {g['meaning_vi']}.", None)]
     gram_chunks += [(lang, t, None) for lang, t in split_mixed("Cách chia: " + g["formation"])]
     gram_chunks += [(lang, t, None) for lang, t in split_mixed("Mẹo nhớ: " + d["memory_hooks"][0])]
+    if g.get("grammar_detail"):
+        gram_chunks.append(("vi", "Giải thích kỹ hơn một chút nhé.", None))
+        gram_chunks += [(lang, t, None) for lang, t in split_mixed(g["grammar_detail"])]
     S("grammar", gram_chunks)
 
-    ex_chunks = [("vi", "Cùng nghe ba ví dụ nhé.", None)]
-    for i, ex in enumerate(g["examples"], 1):
+    ex_chunks = [("vi", "Cùng nghe các ví dụ nhé.", None)]
+    for i, ex in enumerate(g["examples"] + g.get("extra_examples", []), 1):
         ex_chunks.append(("vi", f"Ví dụ {i}:", None))
         ex_chunks.append(("ja", ex["ja"], f"{ex['ja']}\n{ex['reading']}\n{ex['vi']}"))
         ex_chunks.append(("vi", ex["vi"], None))
@@ -128,11 +160,18 @@ def build_segments(d):
     return segs
 
 
-def tts(text, voice, lang, out):
-    subprocess.run([TTS, "speak", "--output", str(out), "--voice", voice,
-                    "--language", lang, "--text-stdin"],
-                   input=text.encode("utf-8"), check=True,
-                   capture_output=True, timeout=240)
+def tts(text, voice, lang, out, retries=2):
+    last = None
+    for _ in range(retries + 1):
+        try:
+            subprocess.run([TTS, "speak", "--output", str(out), "--voice", voice,
+                            "--language", lang, "--text-stdin"],
+                           input=text.encode("utf-8"), check=True,
+                           capture_output=True, timeout=240)
+            return
+        except subprocess.CalledProcessError as e:
+            last = e
+    raise RuntimeError(f"TTS thất bại sau {retries+1} lần thử: {text[:80]!r}") from last
 
 
 def duration(path):
@@ -159,9 +198,15 @@ def srt_time(sec):
 
 def main():
     day = None
+    hook = None
     if "--day" in sys.argv:
         v = sys.argv[sys.argv.index("--day") + 1]
         day = None if v == "auto" else int(v)
+    if "--hook-file" in sys.argv:
+        hp = Path(sys.argv[sys.argv.index("--hook-file") + 1])
+        hook = hp.read_text(encoding="utf-8").strip()
+        if not hook:
+            raise SystemExit(f"Hook file trống: {hp}")
     state_file = BASE / "state.json"
     state = json.loads(state_file.read_text()) if state_file.exists() else {}
     if day is None:
@@ -177,8 +222,15 @@ def main():
     chunk_dir = work / "chunks"
     for p in (slide_dir, chunk_dir):
         p.mkdir(parents=True, exist_ok=True)
+    # vô hiệu cache TTS khi đổi template/giọng/hook (hook khác nhau mỗi ngày)
+    ver = TEMPLATE_V + ("|hook:" + hashlib.sha1(hook.encode("utf-8")).hexdigest()[:8] if hook else "")
+    ver_file = work / ".template_v"
+    if not ver_file.exists() or ver_file.read_text().strip() != ver:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        ver_file.write_text(ver)
 
-    segments = build_segments(d)
+    segments = build_segments(d, hook=hook)
     print(f"Bài {day}: {len(segments)} slide, "
           f"{sum(len(s['chunks']) for s in segments)} đoạn thoại", flush=True)
 
@@ -196,8 +248,11 @@ def main():
         files = []
         for ci, ch in enumerate(seg["chunks"]):
             mp3 = chunk_dir / f"s{si}c{ci}.mp3"
+            spoken = clean_speech(ch["text"])
+            if not spoken or not re.search(r"\w", spoken):
+                continue  # chunk chỉ còn ký hiệu, bỏ qua
             if not mp3.exists() or mp3.stat().st_size == 0:
-                tts(ch["text"],
+                tts(spoken,
                     JA_VOICE if ch["lang"] == "ja" else VI_VOICE,
                     ch["lang"], mp3)
             dur = duration(mp3)
@@ -220,7 +275,7 @@ def main():
 
     # slides
     date_str = NOW.strftime("Ngày %d/%m/%Y")
-    slide_paths = render_all(d, next_theme, date_str, str(slide_dir))
+    slide_paths = render_all(d, next_theme, date_str, str(slide_dir), hook=hook)
     print("Đã render", len(slide_paths), "slide", flush=True)
 
     # per-segment video
@@ -228,11 +283,22 @@ def main():
     for si, seg in enumerate(segments):
         mp3, adur = seg_audios[si]
         mp4 = work / f"seg{si}.mp4"
-        run(["ffmpeg", "-y", "-loop", "1", "-framerate", "30",
-             "-i", slide_paths[si], "-i", str(mp3),
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-             "-t", f"{adur + 0.6:.2f}", str(mp4)])
+        if si == 0 and hook:
+            # Prompt 11: punch-in zoom 30% ở đoạn mở đầu (hook), thay cho ảnh tĩnh
+            frames = max(1, int(round((adur + 0.6) * 30)))
+            vf = (f"zoompan=z='min(1+0.001*on,1.3)':x='iw/2-(iw/zoom/2)':"
+                  f"y='ih/2-(ih/zoom/2)':d={frames}:s=1280x720:fps=30,format=yuv420p")
+            run(["ffmpeg", "-y", "-i", slide_paths[si], "-i", str(mp3),
+                 "-vf", vf,
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                 "-t", f"{adur + 0.6:.2f}", str(mp4)])
+        else:
+            run(["ffmpeg", "-y", "-loop", "1", "-framerate", "30",
+                 "-i", slide_paths[si], "-i", str(mp3),
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                 "-t", f"{adur + 0.6:.2f}", str(mp4)])
         seg_mp4s.append(mp4)
 
     concat_list = work / "video_concat.txt"
