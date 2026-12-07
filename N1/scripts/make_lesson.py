@@ -78,6 +78,10 @@ def clean_speech(text):
     text = re.sub(r"\s+,", ",", text)
     text = re.sub(r"(,\s*)+$", "", text)
     text = re.sub(r"^(\s*,)+", "", text).strip()
+    # Cùng lớp lỗi: đoạn mở/kết bằng dấu gạch, chấm phẩy, hai chấm, 、 (vd "— như sắp bay",
+    # "A —", "はともかく、") — bỏ dấu thừa ở đầu/cuối, giữ nguyên nội dung đọc.
+    text = re.sub(r"^[\s—–\-;:、]+", "", text)
+    text = re.sub(r"[\s—–\-;:、]+$", "", text).strip()
     return text
 
 
