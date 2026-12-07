@@ -74,6 +74,10 @@ def clean_speech(text):
     text = re.sub(r"\bV(?=\W)", "động từ", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r"([,.])\1+", r"\1", text)
+    # TTS từ chối đoạn ngắn kết thúc bằng dấu phẩy (vd "lưỡi dao ,") — bỏ phẩy thừa ở đầu/cuối
+    text = re.sub(r"\s+,", ",", text)
+    text = re.sub(r"(,\s*)+$", "", text)
+    text = re.sub(r"^(\s*,)+", "", text).strip()
     return text
 
 
